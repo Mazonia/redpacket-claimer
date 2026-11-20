@@ -362,6 +362,56 @@ class TestBrowserResilience(unittest.IsolatedAsyncioTestCase):
             mock_reinit.assert_not_called()
 
 
+class TestSessionAuthenticationAndLogin(unittest.IsolatedAsyncioTestCase):
+    async def test_is_login_page_detection_via_url(self):
+        redeemer = BinanceRedeemer(headless=True)
+        mock_page = AsyncMock()
+        mock_page.url = "https://accounts.binance.com/en/login?return_to=aHR0cHM6Ly93d3cuYmluYW5jZS5jb20v"
+        mock_page.title.return_value = "Log In | Binance"
+        mock_page.query_selector.return_value = None
+        redeemer.page = mock_page
+
+        self.assertTrue(await redeemer._is_login_page())
+
+    async def test_is_login_page_false_on_crypto_box(self):
+        redeemer = BinanceRedeemer(headless=True)
+        mock_page = AsyncMock()
+        mock_page.url = "https://www.binance.com/en/my/wallet/account/payment/cryptobox"
+        mock_page.title.return_value = "Crypto Box | Binance Pay"
+        mock_page.query_selector.return_value = None
+        redeemer.page = mock_page
+
+        self.assertFalse(await redeemer._is_login_page())
+
+    async def test_claim_crypto_box_returns_session_expired_when_redirected_to_login(self):
+        redeemer = BinanceRedeemer(headless=True)
+        mock_page = AsyncMock()
+        mock_page.url = "https://accounts.binance.com/en/login"
+        mock_page.title.return_value = "Log In | Binance"
+        redeemer.page = mock_page
+        redeemer.context = MagicMock()
+
+        with patch.object(redeemer, "ensure_browser_alive", new_callable=AsyncMock), \
+             patch.object(redeemer, "_is_error_page", new_callable=AsyncMock, return_value=False), \
+             patch.object(redeemer, "_dismiss_modals", new_callable=AsyncMock):
+            result = await redeemer.claim_crypto_box_code("PMOCAC0A", max_attempts=1)
+            self.assertEqual(result.get("status"), "session_expired")
+            self.assertIn("session expired", result.get("message", "").lower())
+
+    async def test_check_login_status_returns_false_when_session_expired(self):
+        redeemer = BinanceRedeemer(headless=True)
+        mock_page = AsyncMock()
+        mock_page.url = "https://accounts.binance.com/en/login"
+        mock_page.title.return_value = "Log In | Binance"
+        redeemer.page = mock_page
+        redeemer.context = MagicMock()
+
+        with patch.object(redeemer, "ensure_browser_alive", new_callable=AsyncMock), \
+             patch.object(redeemer, "_is_error_page", new_callable=AsyncMock, return_value=False):
+            is_logged_in = await redeemer.check_login_status()
+            self.assertFalse(is_logged_in)
+
+
 class TestSingleInstanceProtection(unittest.TestCase):
     def test_ensure_single_claimer_instance_terminates_older_instance(self):
         from main import ensure_single_claimer_instance

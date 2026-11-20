@@ -338,8 +338,13 @@ def update_worker_status(last_claim: Optional[Dict[str, Any]] = None):
         except Exception:
             pass
 
+        is_session_expired = globals().get("SESSION_EXPIRED", False)
+        worker_state = "needs_login" if is_session_expired else "running"
+
         status_data.update({
-            "status": "running",
+            "status": worker_state,
+            "session_valid": not is_session_expired,
+            "login_required": is_session_expired,
             "pid": os.getpid(),
             "process_name": proc_name,
             "executable": proc_exe,
@@ -471,6 +476,7 @@ client = TelegramClient(
 )
 redeemer = BinanceRedeemer(headless=HEADLESS_MODE)
 claimed_items: Set[str] = load_claimed_cache()
+SESSION_EXPIRED: bool = False
 
 
 async def process_single_item(
@@ -492,6 +498,13 @@ async def process_single_item(
         is_locked, remaining_s, remaining_str = redeemer.is_locked_out()
         if is_locked:
             log_print(f"[bold red][{now_str}] ⏳ Account on Binance Lockout ({remaining_str} remaining). Cannot claim '{identifier}' now — holding in queue (Channel: {channel}).[/bold red]")
+            enqueue_held_drop(item_type, identifier, extra, timestamp=timestamp, channel=channel)
+            return
+
+        # Check if Binance session has expired
+        global SESSION_EXPIRED
+        if SESSION_EXPIRED:
+            log_print(f"[bold red][{now_str}] ⚠️ Binance Session Expired! Holding {item_type} '{identifier}' in queue until login is restored (Channel: {channel}). Run 'login.bat' to log in.[/bold red]")
             enqueue_held_drop(item_type, identifier, extra, timestamp=timestamp, channel=channel)
             return
 
@@ -525,6 +538,17 @@ async def process_single_item(
                     border_style="red"
                 ))
                 enqueue_held_drop(item_type, identifier, extra, timestamp=ts, channel=channel)
+            elif status == "session_expired":
+                SESSION_EXPIRED = True
+                log_print(Panel(
+                    f"[bold red]🚫 BINANCE SESSION EXPIRED / LOGIN REQUIRED[/bold red]\n"
+                    f"[bold white]Cannot claim '{identifier}' because your Binance login session has ended.[/bold white]\n"
+                    f"[bold yellow]Code held in queue. Please run 'login.bat' to open a browser window and log into Binance.[/bold yellow]",
+                    title="[bold red]Authentication Required[/bold red]",
+                    border_style="red"
+                ))
+                enqueue_held_drop(item_type, identifier, extra, timestamp=ts, channel=channel)
+                update_worker_status()
             elif status in ["server_error", "network_timeout"]:
                 log_print(f"[bold yellow][{claim_time_str}] [!] Code '{identifier}' hit {status} ({msg}). Not cached.[/bold yellow]")
                 if (time.time() - ts) < MAX_FRESH_CODE_AGE_SECONDS:
@@ -548,6 +572,17 @@ async def process_single_item(
                 rem_str = redeemer.get_lockout_remaining_str()
                 log_print(f"[bold red][{claim_time_str}] 🚫 Lockout active ({rem_str} remaining). Square post '{identifier}' held in queue.[/bold red]")
                 enqueue_held_drop(item_type, identifier, extra, timestamp=ts, channel=channel)
+            elif status == "session_expired":
+                SESSION_EXPIRED = True
+                log_print(Panel(
+                    f"[bold red]🚫 BINANCE SESSION EXPIRED / LOGIN REQUIRED[/bold red]\n"
+                    f"[bold white]Cannot claim '{identifier}' because your Binance login session has ended.[/bold white]\n"
+                    f"[bold yellow]Code held in queue. Please run 'login.bat' to open a browser window and log into Binance.[/bold yellow]",
+                    title="[bold red]Authentication Required[/bold red]",
+                    border_style="red"
+                ))
+                enqueue_held_drop(item_type, identifier, extra, timestamp=ts, channel=channel)
+                update_worker_status()
             elif status in ["server_error", "network_timeout"]:
                 log_print(f"[bold yellow][{claim_time_str}] [!] Square post '{identifier}' hit {status}. Not cached.[/bold yellow]")
                 if (time.time() - ts) < MAX_FRESH_CODE_AGE_SECONDS:
@@ -571,6 +606,17 @@ async def process_single_item(
                 rem_str = redeemer.get_lockout_remaining_str()
                 log_print(f"[bold red][{claim_time_str}] 🚫 Lockout active ({rem_str} remaining). Link '{identifier}' held in queue.[/bold red]")
                 enqueue_held_drop(item_type, identifier, extra, timestamp=ts, channel=channel)
+            elif status == "session_expired":
+                SESSION_EXPIRED = True
+                log_print(Panel(
+                    f"[bold red]🚫 BINANCE SESSION EXPIRED / LOGIN REQUIRED[/bold red]\n"
+                    f"[bold white]Cannot claim '{identifier}' because your Binance login session has ended.[/bold white]\n"
+                    f"[bold yellow]Code held in queue. Please run 'login.bat' to open a browser window and log into Binance.[/bold yellow]",
+                    title="[bold red]Authentication Required[/bold red]",
+                    border_style="red"
+                ))
+                enqueue_held_drop(item_type, identifier, extra, timestamp=ts, channel=channel)
+                update_worker_status()
             elif status in ["server_error", "network_timeout"]:
                 log_print(f"[bold yellow][{claim_time_str}] [!] Link '{identifier}' hit {status}. Not cached.[/bold yellow]")
                 if (time.time() - ts) < MAX_FRESH_CODE_AGE_SECONDS:
@@ -930,6 +976,21 @@ async def lockout_queue_monitor():
             if not held_drops:
                 continue
 
+            # If session was marked expired, check if login was restored by external login.py
+            global SESSION_EXPIRED
+            if SESSION_EXPIRED:
+                if os.path.exists(STATUS_FILE):
+                    try:
+                        with open(STATUS_FILE, "r", encoding="utf-8") as f:
+                            sdata = json.load(f)
+                        if sdata.get("session_valid") is True and not sdata.get("login_required"):
+                            SESSION_EXPIRED = False
+                            log_print("[bold green]✓ Binance login session restoration detected! Resuming auto-claimer processing.[/bold green]")
+                    except Exception:
+                        pass
+                if SESSION_EXPIRED:
+                    continue
+
             is_locked, remaining_s, remaining_str = redeemer.is_locked_out()
             if is_locked:
                 continue
@@ -1057,7 +1118,9 @@ async def main():
         while True:
             try:
                 await redeemer.initialize()
-                await redeemer.check_login_status()
+                is_logged_in = await redeemer.check_login_status()
+                SESSION_EXPIRED = not is_logged_in
+                update_worker_status()
                 await connect_and_listen(catchup_limit=cli_args.catchup)
             except KeyboardInterrupt:
                 raise

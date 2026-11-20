@@ -253,6 +253,33 @@ class BinanceRedeemer:
         """Backward compatibility alias for _is_error_page."""
         return await self._is_error_page()
 
+    async def _is_login_page(self) -> bool:
+        """
+        Detects if Binance has redirected to the login or authentication screen:
+        - URL contains 'accounts.binance.com' or '/login'
+        - Page title contains 'Log In' or 'Login'
+        - Presence of login input/button elements (name='username', 'Continue with Passkey', 'Log In' button)
+        """
+        if not self.page:
+            return False
+        try:
+            url = (self.page.url or "").lower()
+            if "accounts.binance.com" in url or "/login" in url or "return_to=" in url:
+                return True
+
+            title = (await self.page.title() or "").lower()
+            if "log in" in title or "login | binance" in title:
+                return True
+
+            login_el = await self.page.query_selector(
+                'input[name="username"], input[name="email"], button:has-text("Log In"), button:has-text("Continue with Passkey")'
+            )
+            if login_el and await login_el.is_visible():
+                return True
+        except Exception:
+            pass
+        return False
+
     async def _recover_from_error(self, target_url: str = CRYPTO_BOX_URL, max_retries: int = 4) -> bool:
         """
         If a 500 or network error page is detected, automatically refreshes and re-navigates
@@ -497,8 +524,8 @@ class BinanceRedeemer:
             await self.reinitialize()
             return True
 
-    async def check_login_status(self):
-        """Navigates to Binance and verifies active login session."""
+    async def check_login_status(self) -> bool:
+        """Navigates to Binance and verifies active login session. Returns True if logged in, False otherwise."""
         await self.ensure_browser_alive()
         
         console.print(f"[cyan][+] Checking session at {CRYPTO_BOX_URL}...[/cyan]")
@@ -509,35 +536,45 @@ class BinanceRedeemer:
             if await self._is_500_error_page():
                 await self._recover_from_500_error(CRYPTO_BOX_URL)
 
-            current_url = self.page.url.lower()
-            is_login_page = "login" in current_url or "accounts.binance" in current_url
+            is_login_page = await self._is_login_page()
             login_btn = await self.page.query_selector('a:has-text("Log In"), button:has-text("Log In")')
 
             if is_login_page or login_btn:
                 console.print("\n[bold yellow]===========================================================[/bold yellow]")
-                console.print("[bold yellow][!] ACTION REQUIRED: Please log into Binance in the opened window.[/bold yellow]")
-                console.print("[bold yellow][!] Complete 2FA/login. Your session will be saved permanently![/bold yellow]")
-                console.print("[bold yellow]===========================================================[/bold yellow]\n")
+                console.print("[bold yellow][!] ACTION REQUIRED: Binance login session expired or not active.[/bold yellow]")
                 if not self.headless:
+                    console.print("[bold yellow][!] Please log into Binance in the opened window.[/bold yellow]")
+                    console.print("[bold yellow][!] Complete 2FA/login. Your session will be saved permanently![/bold yellow]")
+                    console.print("[bold yellow]===========================================================[/bold yellow]\n")
                     while True:
                         await asyncio.sleep(3)
-                        cur_url = self.page.url.lower()
-                        if "login" not in cur_url and "accounts.binance" not in cur_url:
+                        if not await self._is_login_page():
                             has_login = await self.page.query_selector('a:has-text("Log In"), button:has-text("Log In")')
                             if not has_login:
                                 console.print("[bold green][✓] Login detected successfully![/bold green]")
-                                break
+                                return True
+                else:
+                    console.print("[bold red][!] Headless mode is active. Cannot display browser for login.[/bold red]")
+                    console.print("[bold cyan][!] Run 'login.bat' to open a visible browser and log into Binance.[/bold cyan]")
+                    console.print("[bold yellow]===========================================================[/bold yellow]\n")
+                    return False
             else:
                 console.print("[bold green][✓] Active Binance session detected! Ready to auto-claim.[/bold green]")
+                return True
         except Exception as e:
             console.print(f"[yellow][!] Initial navigation notice: {e}[/yellow]")
             if await self._is_500_error_page():
                 await self._recover_from_500_error(CRYPTO_BOX_URL)
+            return not await self._is_login_page()
 
     async def _find_crypto_box_input(self):
         """Attempts to find the Crypto Box code input field with tab check."""
+        if await self._is_login_page():
+            return None
         if await self._is_error_page():
             await self._recover_from_error(CRYPTO_BOX_URL)
+        if await self._is_login_page():
+            return None
 
         # Accept cookie preferences if blocking UI
         try:
@@ -554,11 +591,11 @@ class BinanceRedeemer:
             'input[placeholder*="red packet code" i]',
             'input[placeholder*="Red Packet" i]',
             'input[placeholder*="Crypto Box" i]',
-            'input[placeholder*="code" i]',
+            'input[placeholder*="code" i]:not([name="username"]):not([name="email"])',
             'input[placeholder*="Box" i]',
             'input[name="code"]',
-            'main input[type="text"]',
-            'input[type="text"]'
+            'main input[type="text"]:not([name="username"]):not([name="email"])',
+            'form input[type="text"]:not([name="username"]):not([name="email"])'
         ]
 
         # Ensure "Receive" tab is active if present
@@ -581,6 +618,9 @@ class BinanceRedeemer:
             try:
                 el = await self.page.wait_for_selector(sel, state="visible", timeout=3500)
                 if el and await el.is_visible():
+                    name_attr = (await el.get_attribute("name") or "").lower()
+                    if name_attr in ["username", "email", "vendor-search-handler"]:
+                        continue
                     return el
             except Exception:
                 continue
@@ -977,6 +1017,15 @@ class BinanceRedeemer:
                     # Dismiss any lingering popups from previous codes
                     await self._dismiss_modals()
 
+                    # Fast-fail if already redirected to login screen
+                    if await self._is_login_page():
+                        console.print(f"[bold red]🚫 BINANCE SESSION EXPIRED: Redirected to login page. Cannot claim code '{code}'.[/bold red]")
+                        console.print("[bold yellow][!] Action Required: Run 'login.bat' to log back into Binance.[/bold yellow]")
+                        result["status"] = "session_expired"
+                        result["message"] = "Binance session expired - login required"
+                        await self._dismiss_modals()
+                        return result
+
                     # Optimize page navigation: if already on CRYPTO_BOX_URL and input field is ready, DO NOT reload!
                     input_field = None
                     is_err = await self._is_error_page()
@@ -995,14 +1044,34 @@ class BinanceRedeemer:
                                 console.print(f"[dim yellow][!] Navigation notice ({e}), attempting error recovery...[/dim yellow]")
                                 await self._recover_from_error(CRYPTO_BOX_URL)
 
+                        if await self._is_login_page():
+                            console.print(f"[bold red]🚫 BINANCE SESSION EXPIRED: Redirected to login page. Cannot claim code '{code}'.[/bold red]")
+                            console.print("[bold yellow][!] Action Required: Run 'login.bat' to log back into Binance.[/bold yellow]")
+                            result["status"] = "session_expired"
+                            result["message"] = "Binance session expired - login required"
+                            await self._dismiss_modals()
+                            return result
+
                         input_field = await self._find_crypto_box_input()
 
                     if not input_field:
+                        if await self._is_login_page():
+                            console.print(f"[bold red]🚫 BINANCE SESSION EXPIRED: Login screen detected. Cannot claim code '{code}'.[/bold red]")
+                            result["status"] = "session_expired"
+                            result["message"] = "Binance session expired - login required"
+                            await self._dismiss_modals()
+                            return result
                         if await self._is_error_page():
                             await self._recover_from_error(CRYPTO_BOX_URL)
                             input_field = await self._find_crypto_box_input()
 
                     if not input_field:
+                        if await self._is_login_page():
+                            console.print(f"[bold red]🚫 BINANCE SESSION EXPIRED: Login screen detected. Cannot claim code '{code}'.[/bold red]")
+                            result["status"] = "session_expired"
+                            result["message"] = "Binance session expired - login required"
+                            await self._dismiss_modals()
+                            return result
                         console.print("[bold red][!] Code input field not found on page.[/bold red]")
                         result["status"] = "input_not_found"
                         result["message"] = "Input field not found"
@@ -1043,7 +1112,14 @@ class BinanceRedeemer:
                             continue
 
                     if not claim_btn:
-                        if await self._is_error_page():
+                        if await self._is_login_page():
+                            console.print(f"[bold red]🚫 BINANCE SESSION EXPIRED: Login screen detected during claim attempt.[/bold red]")
+                            console.print("[bold yellow][!] Action Required: Run 'login.bat' to log back into Binance.[/bold yellow]")
+                            result["status"] = "session_expired"
+                            result["message"] = "Binance session expired - login required"
+                            await self._dismiss_modals()
+                            return result
+                        elif await self._is_error_page():
                             result["status"] = "server_error"
                             result["message"] = "Binance Error on page"
                         else:
@@ -1213,6 +1289,14 @@ class BinanceRedeemer:
                     response = await self.page.goto(post_url, wait_until="domcontentloaded", timeout=25000)
                     await self._human_delay(2.0, 3.5)
 
+                    if await self._is_login_page():
+                        console.print(f"[bold red]🚫 BINANCE SESSION EXPIRED: Redirected to login page. Cannot claim Square post.[/bold red]")
+                        console.print("[bold yellow][!] Action Required: Run 'login.bat' to log back into Binance.[/bold yellow]")
+                        result["status"] = "session_expired"
+                        result["message"] = "Binance session expired - login required"
+                        await self._dismiss_modals()
+                        return result
+
                     if (response and response.status >= 500) or await self._is_error_page():
                         console.print("[yellow][!] Error encountered loading Binance Square post. Recovering...[/yellow]")
                         recovered = await self._recover_from_error(post_url)
@@ -1373,6 +1457,14 @@ class BinanceRedeemer:
                     await self._dismiss_modals()
                     response = await self.page.goto(url, wait_until="domcontentloaded", timeout=25000)
                     await self._human_delay(1.5, 2.5)
+
+                    if await self._is_login_page():
+                        console.print(f"[bold red]🚫 BINANCE SESSION EXPIRED: Redirected to login page. Cannot open Red Packet link.[/bold red]")
+                        console.print("[bold yellow][!] Action Required: Run 'login.bat' to log back into Binance.[/bold yellow]")
+                        result["status"] = "session_expired"
+                        result["message"] = "Binance session expired - login required"
+                        await self._dismiss_modals()
+                        return result
 
                     if (response and response.status >= 500) or await self._is_error_page():
                         console.print("[yellow][!] Error loading Red Packet link. Recovering...[/yellow]")

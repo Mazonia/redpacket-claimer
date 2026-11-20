@@ -233,6 +233,16 @@ def show_worker_dashboard():
         tg_status_str = "[dim]Offline[/dim]"
     status_panel_text += f"Telegram Listener: {tg_status_str}\n"
 
+    # Session / Login status
+    login_required = sdata.get("login_required", False)
+    session_valid = sdata.get("session_valid", True)
+    if login_required or not session_valid:
+        status_panel_text += "Binance Session:   [bold red]⚠️ SESSION EXPIRED / LOGIN REQUIRED (Run 'login.bat' to re-authenticate)[/bold red]\n"
+    elif is_running:
+        status_panel_text += "Binance Session:   [bold green]✓ Active & Authenticated[/bold green]\n"
+    else:
+        status_panel_text += "Binance Session:   [dim]Unknown (Worker offline)[/dim]\n"
+
     # Lockout status
     lockout_active = sdata.get("lockout_active", False)
     rem_str = sdata.get("lockout_remaining_str", "")
