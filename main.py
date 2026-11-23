@@ -995,6 +995,11 @@ async def lockout_queue_monitor():
             if is_locked:
                 continue
 
+            # Ensure browser session is initialized before claiming held drops
+            if not redeemer.context or not redeemer.page:
+                await asyncio.sleep(1)
+                continue
+
             # Lockout cleared and we have held drops!
             drops_to_process = list(held_drops)
             console.print(Panel(
@@ -1112,15 +1117,20 @@ async def main():
             border_style="yellow"
         ))
 
+    try:
+        await redeemer.initialize()
+        is_logged_in = await redeemer.check_login_status()
+        SESSION_EXPIRED = not is_logged_in
+        update_worker_status()
+    except Exception as e:
+        log_print(f"[bold red][!] Initial browser startup notice: {e}[/bold red]")
+
     lockout_task = asyncio.create_task(lockout_queue_monitor())
 
     try:
         while True:
             try:
-                await redeemer.initialize()
-                is_logged_in = await redeemer.check_login_status()
-                SESSION_EXPIRED = not is_logged_in
-                update_worker_status()
+                await redeemer.ensure_browser_alive()
                 await connect_and_listen(catchup_limit=cli_args.catchup)
             except KeyboardInterrupt:
                 raise

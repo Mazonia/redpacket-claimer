@@ -69,6 +69,7 @@ class BinanceRedeemer:
         self.page: Optional[Page] = None
         self._pw = None
         self._lock = asyncio.Lock()
+        self._init_lock = asyncio.Lock()
         self.consecutive_failures = 0
         self.lockout_until = self._load_lockout()
 
@@ -424,78 +425,93 @@ class BinanceRedeemer:
 
     async def initialize(self):
         """Starts Playwright with persistent context so login session and cookies persist."""
-        if self.context:
-            return
+        async with self._init_lock:
+            if self.context and self.page:
+                try:
+                    if hasattr(self.page, "is_closed") and not self.page.is_closed():
+                        return
+                except Exception:
+                    pass
 
-        self._cleanup_stale_locks()
-        self._pw = await async_playwright().start()
-        console.print(f"[bold cyan][+] Launching Playwright browser (Headless: {self.headless})...[/bold cyan]")
-        os.makedirs(USER_DATA_DIR, exist_ok=True)
-        
-        try:
-            self.context = await self._pw.chromium.launch_persistent_context(
-                user_data_dir=USER_DATA_DIR,
-                headless=self.headless,
-                viewport={"width": 1280, "height": 850},
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                args=[
-                    "--disable-blink-features=AutomationControlled",
-                    "--no-sandbox",
-                    "--disable-setuid-sandbox",
-                    "--disable-infobars",
-                    "--window-size=1280,850"
-                ]
-            )
-        except Exception as e:
-            if "existing browser session" in str(e).lower() or "process cannot access" in str(e).lower():
-                console.print("[dim yellow][!] Stale browser session detected. Auto-recovering profile...[/dim yellow]")
-                self._cleanup_stale_locks()
-                await asyncio.sleep(1.0)
+            self._cleanup_stale_locks()
+            if not self._pw:
+                self._pw = await async_playwright().start()
+            console.print(f"[bold cyan][+] Launching Playwright browser (Headless: {self.headless})...[/bold cyan]")
+            os.makedirs(USER_DATA_DIR, exist_ok=True)
+            
+            launch_args = [
+                "--disable-blink-features=AutomationControlled",
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+                "--disable-infobars",
+                "--window-size=1280,850"
+            ]
+
+            try:
                 self.context = await self._pw.chromium.launch_persistent_context(
                     user_data_dir=USER_DATA_DIR,
                     headless=self.headless,
                     viewport={"width": 1280, "height": 850},
                     user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                    args=[
-                        "--disable-blink-features=AutomationControlled",
-                        "--no-sandbox",
-                        "--disable-setuid-sandbox",
-                        "--disable-infobars",
-                        "--window-size=1280,850"
-                    ]
+                    args=launch_args
                 )
-            else:
-                raise e
+            except Exception as e:
+                err_msg = str(e).lower()
+                recovery_signatures = [
+                    "existing browser session",
+                    "process cannot access",
+                    "target page, context or browser has been closed",
+                    "closed",
+                    "exitcode",
+                ]
+                if any(sig in err_msg for sig in recovery_signatures):
+                    console.print("[dim yellow][!] Stale or interrupted browser session detected. Auto-recovering profile...[/dim yellow]")
+                    self._cleanup_stale_locks()
+                    await asyncio.sleep(1.5)
+                    self.context = await self._pw.chromium.launch_persistent_context(
+                        user_data_dir=USER_DATA_DIR,
+                        headless=self.headless,
+                        viewport={"width": 1280, "height": 850},
+                        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                        args=launch_args
+                    )
+                else:
+                    raise e
 
-        self.page = await self.context.new_page()
-        # Set default action timeout to 10 seconds to give unstable/laggy connections enough buffer
-        self.page.set_default_timeout(10000)
-        console.print("[bold green][✓] Persistent browser session ready![/bold green]")
+            if self.context.pages:
+                self.page = self.context.pages[0]
+            else:
+                self.page = await self.context.new_page()
+
+            # Set default action timeout to 10 seconds to give unstable/laggy connections enough buffer
+            self.page.set_default_timeout(10000)
+            console.print("[bold green][✓] Persistent browser session ready![/bold green]")
 
     async def reinitialize(self):
         """Cleanly tears down any zombie browser context and starts a fresh persistent context."""
-        try:
-            if self.page:
-                try:
-                    await self.page.close()
-                except Exception:
-                    pass
-            if self.context:
-                try:
-                    await self.context.close()
-                except Exception:
-                    pass
-            if self._pw:
-                try:
-                    await self._pw.stop()
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        finally:
-            self.context = None
-            self.page = None
-            self._pw = None
+        async with self._init_lock:
+            try:
+                if self.page:
+                    try:
+                        await self.page.close()
+                    except Exception:
+                        pass
+                if self.context:
+                    try:
+                        await self.context.close()
+                    except Exception:
+                        pass
+                if self._pw:
+                    try:
+                        await self._pw.stop()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            finally:
+                self.context = None
+                self.page = None
+                self._pw = None
 
         await self.initialize()
 
@@ -526,46 +542,47 @@ class BinanceRedeemer:
 
     async def check_login_status(self) -> bool:
         """Navigates to Binance and verifies active login session. Returns True if logged in, False otherwise."""
-        await self.ensure_browser_alive()
-        
-        console.print(f"[cyan][+] Checking session at {CRYPTO_BOX_URL}...[/cyan]")
-        try:
-            await self.page.goto(CRYPTO_BOX_URL, wait_until="domcontentloaded", timeout=20000)
-            await asyncio.sleep(2.5)
+        async with self._lock:
+            await self.ensure_browser_alive()
             
-            if await self._is_500_error_page():
-                await self._recover_from_500_error(CRYPTO_BOX_URL)
+            console.print(f"[cyan][+] Checking session at {CRYPTO_BOX_URL}...[/cyan]")
+            try:
+                await self.page.goto(CRYPTO_BOX_URL, wait_until="domcontentloaded", timeout=20000)
+                await asyncio.sleep(2.5)
+                
+                if await self._is_500_error_page():
+                    await self._recover_from_500_error(CRYPTO_BOX_URL)
 
-            is_login_page = await self._is_login_page()
-            login_btn = await self.page.query_selector('a:has-text("Log In"), button:has-text("Log In")')
+                is_login_page = await self._is_login_page()
+                login_btn = await self.page.query_selector('a:has-text("Log In"), button:has-text("Log In")')
 
-            if is_login_page or login_btn:
-                console.print("\n[bold yellow]===========================================================[/bold yellow]")
-                console.print("[bold yellow][!] ACTION REQUIRED: Binance login session expired or not active.[/bold yellow]")
-                if not self.headless:
-                    console.print("[bold yellow][!] Please log into Binance in the opened window.[/bold yellow]")
-                    console.print("[bold yellow][!] Complete 2FA/login. Your session will be saved permanently![/bold yellow]")
-                    console.print("[bold yellow]===========================================================[/bold yellow]\n")
-                    while True:
-                        await asyncio.sleep(3)
-                        if not await self._is_login_page():
-                            has_login = await self.page.query_selector('a:has-text("Log In"), button:has-text("Log In")')
-                            if not has_login:
-                                console.print("[bold green][✓] Login detected successfully![/bold green]")
-                                return True
+                if is_login_page or login_btn:
+                    console.print("\n[bold yellow]===========================================================[/bold yellow]")
+                    console.print("[bold yellow][!] ACTION REQUIRED: Binance login session expired or not active.[/bold yellow]")
+                    if not self.headless:
+                        console.print("[bold yellow][!] Please log into Binance in the opened window.[/bold yellow]")
+                        console.print("[bold yellow][!] Complete 2FA/login. Your session will be saved permanently![/bold yellow]")
+                        console.print("[bold yellow]===========================================================[/bold yellow]\n")
+                        while True:
+                            await asyncio.sleep(3)
+                            if not await self._is_login_page():
+                                has_login = await self.page.query_selector('a:has-text("Log In"), button:has-text("Log In")')
+                                if not has_login:
+                                    console.print("[bold green][✓] Login detected successfully![/bold green]")
+                                    return True
+                    else:
+                        console.print("[bold red][!] Headless mode is active. Cannot display browser for login.[/bold red]")
+                        console.print("[bold cyan][!] Run 'login.bat' to open a visible browser and log into Binance.[/bold cyan]")
+                        console.print("[bold yellow]===========================================================[/bold yellow]\n")
+                        return False
                 else:
-                    console.print("[bold red][!] Headless mode is active. Cannot display browser for login.[/bold red]")
-                    console.print("[bold cyan][!] Run 'login.bat' to open a visible browser and log into Binance.[/bold cyan]")
-                    console.print("[bold yellow]===========================================================[/bold yellow]\n")
-                    return False
-            else:
-                console.print("[bold green][✓] Active Binance session detected! Ready to auto-claim.[/bold green]")
-                return True
-        except Exception as e:
-            console.print(f"[yellow][!] Initial navigation notice: {e}[/yellow]")
-            if await self._is_500_error_page():
-                await self._recover_from_500_error(CRYPTO_BOX_URL)
-            return not await self._is_login_page()
+                    console.print("[bold green][✓] Active Binance session detected! Ready to auto-claim.[/bold green]")
+                    return True
+            except Exception as e:
+                console.print(f"[yellow][!] Initial navigation notice: {e}[/yellow]")
+                if await self._is_500_error_page():
+                    await self._recover_from_500_error(CRYPTO_BOX_URL)
+                return not await self._is_login_page()
 
     async def _find_crypto_box_input(self):
         """Attempts to find the Crypto Box code input field with tab check."""
