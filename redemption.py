@@ -21,6 +21,8 @@ USER_DATA_DIR = os.path.abspath("./user_data")
 LOCKOUT_STATE_FILE = os.path.abspath("./user_data/lockout_state.json")
 
 # Binance Official Crypto Box Redemption URL
+from parser import is_trusted_binance_url, is_trusted_binance_host  # noqa: E402
+
 CRYPTO_BOX_URL = "https://www.binance.com/en/my/wallet/account/payment/cryptobox"
 
 
@@ -1275,6 +1277,10 @@ class BinanceRedeemer:
         Navigates to post, fills the extracted answer into the answer/comment box, and claims.
         Guaranteed single-threaded execution using asyncio.Lock.
         """
+        if not is_trusted_binance_url(post_url):
+            console.print(f"[bold red]🛑 Refusing to open non-Binance Square link: {post_url}[/bold red]")
+            return {"url": post_url, "answer": answer, "status": "blocked",
+                    "message": "Untrusted (non-binance.com) link refused"}
         async with self._lock:
             is_locked, remaining_s, remaining_str = self.is_locked_out()
             if is_locked:
@@ -1304,6 +1310,10 @@ class BinanceRedeemer:
 
                     await self._dismiss_modals()
                     response = await self.page.goto(post_url, wait_until="domcontentloaded", timeout=25000)
+                    if await self._left_binance():
+                        result["status"] = "blocked"
+                        result["message"] = "Square link redirected outside binance.com"
+                        return result
                     await self._human_delay(2.0, 3.5)
 
                     if await self._is_login_page():
@@ -1449,8 +1459,27 @@ class BinanceRedeemer:
 
             return result
 
+    async def _left_binance(self) -> bool:
+        """True if the page ended up off binance.com (e.g. a shortlink redirect). Navigates back if so."""
+        try:
+            from urllib.parse import urlparse
+            host = urlparse(self.page.url or "").hostname
+        except Exception:
+            host = None
+        if host and not is_trusted_binance_host(host):
+            console.print(f"[bold red]🛑 Redirected off Binance to '{host}' — refusing to interact.[/bold red]")
+            try:
+                await self.page.goto(CRYPTO_BOX_URL, wait_until="domcontentloaded", timeout=25000)
+            except Exception:
+                pass
+            return True
+        return False
+
     async def claim_red_packet_url(self, url: str, max_attempts: int = 3) -> Dict[str, Any]:
         """Navigates to direct s.binance.com red packet links and auto-clicks Open. Single-threaded via asyncio.Lock."""
+        if not is_trusted_binance_url(url):
+            console.print(f"[bold red]🛑 Refusing to open non-Binance link: {url}[/bold red]")
+            return {"url": url, "status": "blocked", "message": "Untrusted (non-binance.com) link refused"}
         async with self._lock:
             is_locked, remaining_s, remaining_str = self.is_locked_out()
             if is_locked:
@@ -1474,6 +1503,11 @@ class BinanceRedeemer:
                     await self._dismiss_modals()
                     response = await self.page.goto(url, wait_until="domcontentloaded", timeout=25000)
                     await self._human_delay(1.5, 2.5)
+
+                    if await self._left_binance():
+                        result["status"] = "blocked"
+                        result["message"] = "Link redirected outside binance.com"
+                        return result
 
                     if await self._is_login_page():
                         console.print(f"[bold red]🚫 BINANCE SESSION EXPIRED: Redirected to login page. Cannot open Red Packet link.[/bold red]")
