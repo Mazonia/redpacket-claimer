@@ -564,7 +564,7 @@ async def process_single_item(
             msg = res.get("message", "")
 
             claim_time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            if status in ["success", "submitted", "opened", "expired", "already_claimed", "invalid"]:
+            if status in ["success", "submitted", "opened", "expired", "already_claimed", "invalid", "blocked"]:
                 log_print(f"[bold green][{claim_time_str}] [✓] Square post '{identifier}' processed ({status}) at {claim_time_str}! (Channel: {channel})[/bold green]")
                 record_claimed_item(item_type, identifier, channel=channel, status=status, message=msg, timestamp=time.time())
                 redeemer.clear_lockout()
@@ -598,7 +598,7 @@ async def process_single_item(
             msg = res.get("message", "")
 
             claim_time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            if status in ["success", "opened", "expired", "already_claimed", "invalid"]:
+            if status in ["success", "opened", "expired", "already_claimed", "invalid", "blocked"]:
                 log_print(f"[bold green][{claim_time_str}] [✓] Red Packet URL '{identifier}' processed ({status}) at {claim_time_str}! (Channel: {channel})[/bold green]")
                 record_claimed_item(item_type, identifier, channel=channel, status=status, message=msg, timestamp=time.time())
                 redeemer.clear_lockout()
