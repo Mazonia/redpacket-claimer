@@ -1,5 +1,6 @@
 import re
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
+from urllib.parse import urlparse
 
 # Standalone 8-character code pattern
 RED_PACKET_PATTERNS = [
@@ -50,6 +51,66 @@ def extract_red_packet_codes(text: str) -> List[str]:
 
     return list(codes)
 
+# ── Strict URL validation ────────────────────────────────────────────────
+# The browser that opens these links is LOGGED IN to Binance, so a link is only
+# ever followed if its real hostname is binance.com or a genuine subdomain.
+# (The old regexes matched e.g. "https://evil.com/?x=binance.com/square/post/1"
+# and the bot would then open https://evil.com/ in the authenticated browser.)
+
+TRUSTED_ROOT_DOMAIN = "binance.com"
+
+
+def is_trusted_binance_host(hostname: Optional[str]) -> bool:
+    host = (hostname or "").lower().rstrip(".")
+    return host == TRUSTED_ROOT_DOMAIN or host.endswith("." + TRUSTED_ROOT_DOMAIN)
+
+
+def _parse_trusted(url: str):
+    try:
+        parsed = urlparse(str(url).strip())
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https"):
+        return None
+    if parsed.username or parsed.password:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port not in (None, 80, 443):
+        return None
+    if not is_trusted_binance_host(parsed.hostname):
+        return None
+    return parsed
+
+
+def is_trusted_binance_url(url: str) -> bool:
+    return _parse_trusted(url) is not None
+
+
+def canonical_square_url(url: str) -> Optional[str]:
+    """Return https://www.binance.com/en/square/post/<id> for a genuine Square link, else None."""
+    parsed = _parse_trusted(url)
+    if not parsed:
+        return None
+    m = re.search(r"/(?:square/post|uni-qr/cpos)/(\d+)(?:[/?#]|$)", parsed.path + "/")
+    if not m:
+        return None
+    return f"https://www.binance.com/en/square/post/{m.group(1)}"
+
+
+def canonical_red_packet_url(url: str) -> Optional[str]:
+    """Return https://s.binance.com/<code> for a genuine shortlink, else None."""
+    parsed = _parse_trusted(url)
+    if not parsed or (parsed.hostname or "").lower() != "s.binance.com":
+        return None
+    m = re.fullmatch(r"/([A-Za-z0-9]+)/?", parsed.path or "")
+    if not m:
+        return None
+    return f"https://s.binance.com/{m.group(1)}"
+
+
 def extract_urls_from_entities(text: str = "", entities: Any = None) -> List[str]:
     """
     Extract URLs embedded in Telegram message entities (such as hidden hyperlinks behind anchor text).
@@ -85,23 +146,24 @@ def extract_urls_from_entities(text: str = "", entities: Any = None) -> List[str
 
     return urls
 
-def extract_square_urls(text: str, entities: Any = None) -> List[str]:
-    """Extract Binance Square post links from text and Telegram message entities."""
-    raw_urls = re.findall(BINANCE_SQUARE_URL_PATTERN, text, re.IGNORECASE)
+def _candidate_urls(text: str, entities: Any = None) -> List[str]:
+    urls = [u.rstrip(").,>]!'\"") for u in re.findall(ANY_URL_PATTERN, text or "")]
     if entities:
-        for u in extract_urls_from_entities(text, entities):
-            if re.search(BINANCE_SQUARE_URL_PATTERN, u, re.IGNORECASE):
-                raw_urls.append(u)
-    return list(dict.fromkeys(raw_urls))
+        urls.extend(extract_urls_from_entities(text, entities))
+    return urls
+
+
+def extract_square_urls(text: str, entities: Any = None) -> List[str]:
+    """Extract genuine Binance Square post links (canonical form) from text and message entities."""
+    found = [canonical_square_url(u) for u in _candidate_urls(text, entities)]
+    return list(dict.fromkeys(u for u in found if u))
+
 
 def extract_red_packet_urls(text: str, entities: Any = None) -> List[str]:
-    """Extract direct s.binance.com red packet claim links from text and Telegram message entities."""
-    raw_urls = re.findall(BINANCE_RED_PACKET_URL_PATTERN, text, re.IGNORECASE)
-    if entities:
-        for u in extract_urls_from_entities(text, entities):
-            if re.search(BINANCE_RED_PACKET_URL_PATTERN, u, re.IGNORECASE):
-                raw_urls.append(u)
-    return list(dict.fromkeys(raw_urls))
+    """Extract genuine s.binance.com red packet shortlinks from text and message entities."""
+    found = [canonical_red_packet_url(u) for u in _candidate_urls(text, entities)]
+    return list(dict.fromkeys(u for u in found if u))
+
 
 def extract_quiz_answers(text: str) -> List[str]:
     """
@@ -143,17 +205,8 @@ def parse_telegram_message(message_or_text: Any, entities: Any = None) -> Dict[s
     red_packet_urls = extract_red_packet_urls(text, entities=entities)
     answers = extract_quiz_answers(text)
 
-    # Format Binance Square URLs to canonical web form:
-    # https://app.binance.com/uni-qr/cpos/POST_ID -> https://www.binance.com/en/square/post/POST_ID
-    formatted_square_urls = []
-    for url in square_urls:
-        cpos_match = re.search(r'cpos/(\d+)', url)
-        if cpos_match:
-            post_id = cpos_match.group(1)
-            formatted_square_urls.append(f"https://www.binance.com/en/square/post/{post_id}")
-        else:
-            base_url = re.sub(r'\?.*$', '', url)
-            formatted_square_urls.append(base_url)
+    # Square URLs are already canonical (https://www.binance.com/en/square/post/<id>)
+    formatted_square_urls = square_urls
 
     return {
         "codes": list(dict.fromkeys(codes)),
