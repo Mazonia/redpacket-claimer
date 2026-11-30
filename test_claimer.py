@@ -577,9 +577,11 @@ class TestLogPrintAndNetworkResilience(unittest.TestCase):
         from rich.text import Text
         import main
 
-        orig_log = main.LOG_FILE
+        import logging
+        orig_handlers = list(main.file_logger.handlers)
+        test_handler = logging.FileHandler(self.test_log, encoding="utf-8")
         try:
-            main.LOG_FILE = self.test_log
+            main.file_logger.handlers = [test_handler]
 
             # 1. Plain string with Rich markup tags
             main.log_print("[bold green]Hello World[/bold green]")
@@ -607,7 +609,17 @@ class TestLogPrintAndNetworkResilience(unittest.TestCase):
             self.assertIn("Custom Text Component", content)
             self.assertIn("Testing error formatting", content)
         finally:
-            main.LOG_FILE = orig_log
+            test_handler.close()
+            main.file_logger.handlers = orig_handlers
+
+    def test_log_file_is_size_capped_and_rotating(self):
+        """claimer.log must rotate instead of growing forever."""
+        import logging.handlers
+        import main
+
+        self.assertTrue(any(isinstance(h, logging.handlers.RotatingFileHandler) for h in main.file_logger.handlers))
+        self.assertGreater(main._log_handler.maxBytes, 0)
+        self.assertGreaterEqual(main._log_handler.backupCount, 1)
 
     def test_update_worker_status_includes_telegram_connected(self):
         """Verify update_worker_status includes telegram_connected field."""
@@ -644,6 +656,57 @@ class TestLogPrintAndNetworkResilience(unittest.TestCase):
                 mock_process.assert_awaited()
             except Exception as e:
                 self.fail(f"live_message_handler raised an unhandled exception: {e}")
+
+
+class TestCacheRetentionAndSessionFlag(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        fd, self.cache_path = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+
+    def tearDown(self):
+        try:
+            os.remove(self.cache_path)
+        except OSError:
+            pass
+
+    def test_old_cache_entries_are_pruned_on_load(self):
+        import json
+        import main
+
+        now = time.time()
+        records = [
+            {"identifier": "OLD12345", "timestamp": now - 60 * 86400, "status": "claimed"},
+            {"identifier": "NEW12345", "timestamp": now - 3600, "status": "claimed"},
+            {"identifier": "LEGACY12"},
+            "PLAIN123",
+        ]
+        with open(self.cache_path, "w", encoding="utf-8") as f:
+            json.dump(records, f)
+
+        orig_cache, orig_details = main.CACHE_FILE, dict(main.claimed_details)
+        try:
+            main.CACHE_FILE = self.cache_path
+            main.claimed_details.clear()
+            loaded = main.load_claimed_cache()
+        finally:
+            main.CACHE_FILE = orig_cache
+            main.claimed_details.clear()
+            main.claimed_details.update(orig_details)
+
+        self.assertNotIn("OLD12345", loaded)
+        self.assertIn("NEW12345", loaded)
+        # Entries without a timestamp are kept (and stamped so they age out later)
+        self.assertIn("LEGACY12", loaded)
+        self.assertIn("PLAIN123", loaded)
+
+    def test_main_declares_session_flag_global(self):
+        """The startup login check must update the module-level SESSION_EXPIRED flag."""
+        import inspect
+        import main
+
+        src = inspect.getsource(main.main)
+        self.assertRegex(src, r"global [^\n]*SESSION_EXPIRED")
 
 
 if __name__ == "__main__":

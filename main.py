@@ -5,6 +5,7 @@ import json
 import time
 import asyncio
 import logging
+import logging.handlers
 import argparse
 from datetime import datetime, timezone
 from typing import Set, Dict, Any, List, Optional
@@ -38,19 +39,30 @@ console = Console()
 LOG_FILE = os.path.abspath("./claimer.log")
 STATUS_FILE = os.path.abspath("./worker_status.json")
 
-# Configure Telethon logger: route warnings & network errors to LOG_FILE with timestamps
+# A single size-capped, rotating log file (claimer.log, claimer.log.1 ... .3) shared by
+# the claimer and Telethon. One handler instance avoids Windows rename/lock clashes.
+LOG_MAX_BYTES = max(1, int(os.getenv("LOG_MAX_MB", "5") or 5)) * 1024 * 1024
+_log_handler = logging.handlers.RotatingFileHandler(
+    LOG_FILE, maxBytes=LOG_MAX_BYTES, backupCount=3, encoding="utf-8", delay=True
+)
+_log_handler.setFormatter(logging.Formatter("[%(asctime)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+
+file_logger = logging.getLogger("claimer")
+file_logger.setLevel(logging.INFO)
+file_logger.propagate = False
+if not file_logger.handlers:
+    file_logger.addHandler(_log_handler)
+
+# Telethon: route warnings & network errors into the same rotating file
 telethon_logger = logging.getLogger("telethon")
 telethon_logger.setLevel(logging.WARNING)
 if not telethon_logger.handlers:
-    fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
-    fh.setFormatter(logging.Formatter("[%(asctime)s] [TELEGRAM] %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
-    telethon_logger.addHandler(fh)
+    telethon_logger.addHandler(_log_handler)
 telethon_logger.propagate = False
 
 
 def log_print(msg: Any, end: str = "\n"):
     """Prints to Rich console and appends clean timestamped text to claimer.log (supports strings, Panels, and renderables)."""
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     clean_text = ""
     try:
         if isinstance(msg, str):
@@ -74,8 +86,9 @@ def log_print(msg: Any, end: str = "\n"):
         clean_text = str(msg)
 
     try:
-        with open(LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(f"[{now_str}] {clean_text}{end}")
+        clean_text = clean_text.strip("\n")
+        if clean_text:
+            file_logger.info(clean_text)
     except Exception:
         pass
     console.print(msg, end=end)
@@ -178,12 +191,20 @@ TARGET_CHANNELS = [c.strip() for c in TARGET_CHANNEL_RAW.split(",") if c.strip()
 
 if not API_ID or not API_HASH or not TARGET_CHANNELS:
     log_print("[bold red][!] ERROR: TELEGRAM_API_ID, TELEGRAM_API_HASH, and TARGET_CHANNEL must be set in your .env file.[/bold red]")
-    input("\nPress Enter to exit...")
-    exit(1)
+    log_print("[yellow]    Copy .env.example to .env and fill in your values (see README > Quick start).[/yellow]")
+    if sys.stdin and sys.stdin.isatty():
+        input("\nPress Enter to exit...")
+    sys.exit(1)
 
 CACHE_FILE = os.path.abspath("./claimed_cache.json")
 HELD_DROPS_FILE = os.path.abspath("./held_drops.json")
 MAX_FRESH_CODE_AGE_SECONDS = 180  # Codes older than 3 minutes are dead in public channels
+# Drops older than this are pruned from claimed_cache.json on load. Anything older than
+# 24h is never claimed anyway, so a short retention keeps the file small and fast to save.
+CACHE_RETENTION_DAYS = max(2, int(os.getenv("CACHE_RETENTION_DAYS", "14") or 14))
+
+# Optional Telegram alerts sent to your own "Saved Messages" chat (wins, lockouts, expired login)
+NOTIFY_TELEGRAM = os.getenv("NOTIFY_TELEGRAM", "false").strip().lower() in ("true", "1", "yes")
 
 # Stepped reconnection backoff schedule for internet disconnections / Telegram unreachability
 # Ladder: 5s -> 10s -> 20s -> 30s -> 1m -> 3m -> 5m -> 10m -> 20m -> 30m
@@ -236,7 +257,7 @@ def load_claimed_cache() -> Set[str]:
                                     "identifier": code,
                                     "type": "code",
                                     "claimed_at": "Pre-existing cache",
-                                    "timestamp": 0.0,
+                                    "timestamp": time.time(),
                                     "channel": "Pre-existing",
                                     "status": "claimed",
                                     "message": ""
@@ -244,6 +265,8 @@ def load_claimed_cache() -> Set[str]:
                         elif isinstance(item, dict):
                             ident = (item.get("identifier") or item.get("code") or "").strip()
                             if ident:
+                                if not item.get("timestamp"):
+                                    item["timestamp"] = time.time()
                                 claimed_set.add(ident)
                                 claimed_details[ident] = item
                 elif isinstance(data, dict):
@@ -259,12 +282,28 @@ def load_claimed_cache() -> Set[str]:
                                     "identifier": ident,
                                     "type": "code",
                                     "claimed_at": str(v),
-                                    "timestamp": 0.0,
+                                    "timestamp": time.time(),
                                     "channel": "Historical Cache",
                                     "status": "claimed"
                                 }
         except Exception as e:
             log_print(f"[dim yellow][!] Warning loading cache: {e}[/dim yellow]")
+
+    # Prune stale entries so the cache (rewritten on every claim) stays small
+    cutoff = time.time() - CACHE_RETENTION_DAYS * 86400
+    stale = []
+    for k, v in claimed_details.items():
+        try:
+            ts = float(v.get("timestamp") or 0) if isinstance(v, dict) else 0.0
+        except (TypeError, ValueError):
+            ts = 0.0
+        if 0 < ts < cutoff:
+            stale.append(k)
+    for k in stale:
+        claimed_set.discard(k)
+        claimed_details.pop(k, None)
+    if stale:
+        log_print(f"[dim][i] Pruned {len(stale)} cached drop(s) older than {CACHE_RETENTION_DAYS} days.[/dim]")
     return claimed_set
 
 
@@ -401,6 +440,17 @@ def record_claimed_item(
     update_worker_status(last_claim=entry)
 
 
+async def notify(text: str):
+    """Sends a short alert to your Telegram 'Saved Messages' when NOTIFY_TELEGRAM=true. Never raises."""
+    if not NOTIFY_TELEGRAM:
+        return
+    try:
+        if client.is_connected():
+            await client.send_message("me", text, link_preview=False)
+    except Exception as e:
+        file_logger.warning(f"Telegram notification failed: {e}")
+
+
 def load_held_drops() -> List[Dict[str, Any]]:
     if os.path.exists(HELD_DROPS_FILE):
         try:
@@ -479,6 +529,24 @@ claimed_items: Set[str] = load_claimed_cache()
 SESSION_EXPIRED: bool = False
 
 
+async def handle_session_expired(item_type: str, identifier: str, extra: str, ts: float, channel: str):
+    """Marks the Binance session as expired, holds the drop, and alerts the user once."""
+    global SESSION_EXPIRED
+    already_expired = SESSION_EXPIRED
+    SESSION_EXPIRED = True
+    log_print(Panel(
+        f"[bold red]🚫 BINANCE SESSION EXPIRED / LOGIN REQUIRED[/bold red]\n"
+        f"[bold white]Cannot claim '{identifier}' because your Binance login session has ended.[/bold white]\n"
+        f"[bold yellow]Code held in queue. Please run 'login.bat' to open a browser window and log into Binance.[/bold yellow]",
+        title="[bold red]Authentication Required[/bold red]",
+        border_style="red"
+    ))
+    enqueue_held_drop(item_type, identifier, extra, timestamp=ts, channel=channel)
+    update_worker_status()
+    if not already_expired:
+        await notify("⚠️ Red Packet Claimer: your Binance login has expired. Drops are being held. Run login.bat on the PC to sign in again.")
+
+
 async def process_single_item(
     item_type: str,
     identifier: str,
@@ -523,6 +591,7 @@ async def process_single_item(
                 log_print(f"[bold green][{claim_time_str}] 🎉 [SUCCESS] Claimed Crypto Box code '{identifier}' at {claim_time_str}! (Channel: {channel}){reward_info}[/bold green]")
                 record_claimed_item(item_type, identifier, channel=channel, status="success", message=msg, reward=reward, timestamp=time.time())
                 redeemer.clear_lockout()
+                await notify(f"🎉 Claimed Crypto Box {identifier} from {channel}{reward_info}")
             elif status in ["expired", "already_claimed", "invalid"]:
                 status_icon = "❌" if status == "expired" else ("↷" if status == "already_claimed" else "⚠️")
                 log_print(f"[yellow][{claim_time_str}] {status_icon} Code '{identifier}' is {status.upper()} (Claim time: {claim_time_str}, Channel: {channel})[/yellow]")
@@ -538,17 +607,9 @@ async def process_single_item(
                     border_style="red"
                 ))
                 enqueue_held_drop(item_type, identifier, extra, timestamp=ts, channel=channel)
+                await notify(f"⏳ Binance rate limit hit. Claims paused for {rem_str}; held drops will be retried automatically.")
             elif status == "session_expired":
-                SESSION_EXPIRED = True
-                log_print(Panel(
-                    f"[bold red]🚫 BINANCE SESSION EXPIRED / LOGIN REQUIRED[/bold red]\n"
-                    f"[bold white]Cannot claim '{identifier}' because your Binance login session has ended.[/bold white]\n"
-                    f"[bold yellow]Code held in queue. Please run 'login.bat' to open a browser window and log into Binance.[/bold yellow]",
-                    title="[bold red]Authentication Required[/bold red]",
-                    border_style="red"
-                ))
-                enqueue_held_drop(item_type, identifier, extra, timestamp=ts, channel=channel)
-                update_worker_status()
+                await handle_session_expired(item_type, identifier, extra, ts, channel)
             elif status in ["server_error", "network_timeout"]:
                 log_print(f"[bold yellow][{claim_time_str}] [!] Code '{identifier}' hit {status} ({msg}). Not cached.[/bold yellow]")
                 if (time.time() - ts) < MAX_FRESH_CODE_AGE_SECONDS:
@@ -573,16 +634,7 @@ async def process_single_item(
                 log_print(f"[bold red][{claim_time_str}] 🚫 Lockout active ({rem_str} remaining). Square post '{identifier}' held in queue.[/bold red]")
                 enqueue_held_drop(item_type, identifier, extra, timestamp=ts, channel=channel)
             elif status == "session_expired":
-                SESSION_EXPIRED = True
-                log_print(Panel(
-                    f"[bold red]🚫 BINANCE SESSION EXPIRED / LOGIN REQUIRED[/bold red]\n"
-                    f"[bold white]Cannot claim '{identifier}' because your Binance login session has ended.[/bold white]\n"
-                    f"[bold yellow]Code held in queue. Please run 'login.bat' to open a browser window and log into Binance.[/bold yellow]",
-                    title="[bold red]Authentication Required[/bold red]",
-                    border_style="red"
-                ))
-                enqueue_held_drop(item_type, identifier, extra, timestamp=ts, channel=channel)
-                update_worker_status()
+                await handle_session_expired(item_type, identifier, extra, ts, channel)
             elif status in ["server_error", "network_timeout"]:
                 log_print(f"[bold yellow][{claim_time_str}] [!] Square post '{identifier}' hit {status}. Not cached.[/bold yellow]")
                 if (time.time() - ts) < MAX_FRESH_CODE_AGE_SECONDS:
@@ -607,16 +659,7 @@ async def process_single_item(
                 log_print(f"[bold red][{claim_time_str}] 🚫 Lockout active ({rem_str} remaining). Link '{identifier}' held in queue.[/bold red]")
                 enqueue_held_drop(item_type, identifier, extra, timestamp=ts, channel=channel)
             elif status == "session_expired":
-                SESSION_EXPIRED = True
-                log_print(Panel(
-                    f"[bold red]🚫 BINANCE SESSION EXPIRED / LOGIN REQUIRED[/bold red]\n"
-                    f"[bold white]Cannot claim '{identifier}' because your Binance login session has ended.[/bold white]\n"
-                    f"[bold yellow]Code held in queue. Please run 'login.bat' to open a browser window and log into Binance.[/bold yellow]",
-                    title="[bold red]Authentication Required[/bold red]",
-                    border_style="red"
-                ))
-                enqueue_held_drop(item_type, identifier, extra, timestamp=ts, channel=channel)
-                update_worker_status()
+                await handle_session_expired(item_type, identifier, extra, ts, channel)
             elif status in ["server_error", "network_timeout"]:
                 log_print(f"[bold yellow][{claim_time_str}] [!] Link '{identifier}' hit {status}. Not cached.[/bold yellow]")
                 if (time.time() - ts) < MAX_FRESH_CODE_AGE_SECONDS:
@@ -856,8 +899,8 @@ async def keepalive_watchdog():
 
 async def connect_and_listen(catchup_limit: int = 35):
     """
-    Manages Telegram client connection and live listening with stepped exponential backoff:
-    30s -> 1m -> 3m -> 5m -> 10m -> 20m -> 30m -> 45m
+    Manages Telegram client connection and live listening with the stepped backoff
+    ladder in RETRY_DELAYS (5s -> 10s -> ... -> 30m).
     """
     attempt = 0
     resolved_entities = []
@@ -1063,7 +1106,7 @@ async def main():
             console.print(f"[bold red]Error running status check: {e}[/bold red]")
             return
 
-    global HEADLESS_MODE, ENABLE_SQUARE_CLAIMS
+    global HEADLESS_MODE, ENABLE_SQUARE_CLAIMS, SESSION_EXPIRED
     if cli_args.headless:
         HEADLESS_MODE = True
         redeemer.headless = True
@@ -1104,6 +1147,7 @@ async def main():
     table.add_row("Queued Held Drops", f"{len(held_drops)} item(s)")
     table.add_row("Lockout Status", lockout_status)
     table.add_row("Catch-Up Sweep Limit", f"{cli_args.catchup} recent drops")
+    table.add_row("Telegram Alerts", "Saved Messages" if NOTIFY_TELEGRAM else "[dim]Off (set NOTIFY_TELEGRAM=true)[/dim]")
     table.add_row("Auto-Reconnect Ladder", "5s → 10s → 20s → 30s → 1m → 3m → 5m → 10m → 20m → 30m")
     console.print(table)
 
@@ -1122,6 +1166,8 @@ async def main():
         is_logged_in = await redeemer.check_login_status()
         SESSION_EXPIRED = not is_logged_in
         update_worker_status()
+        if SESSION_EXPIRED:
+            log_print("[bold red][!] Binance is not logged in. Drops will be held until you run login.bat.[/bold red]")
     except Exception as e:
         log_print(f"[bold red][!] Initial browser startup notice: {e}[/bold red]")
 

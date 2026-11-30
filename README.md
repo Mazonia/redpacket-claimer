@@ -1,5 +1,9 @@
 # 🎁 Binance Red Packet & Binance Square Auto-Claimer
 
+[![Tests](https://github.com/Mazonia/redpacket-claimer/actions/workflows/tests.yml/badge.svg)](https://github.com/Mazonia/redpacket-claimer/actions/workflows/tests.yml)
+![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
+![Platform](https://img.shields.io/badge/platform-Windows-0078D6?logo=windows&logoColor=white)
+
 A high-performance, automated Python application that monitors Telegram channels for Binance Red Packet (Crypto Box) codes and Binance Square Comment-to-Earn reward drops, automatically redeeming them on Binance in real-time.
 
 ---
@@ -31,6 +35,13 @@ A high-performance, automated Python application that monitors Telegram channels
 
 - **💾 Local Cache & Duplicate Prevention**:
   - Keeps a local `claimed_cache.json` to prevent re-submitting previously processed codes.
+  - Entries older than `CACHE_RETENTION_DAYS` (default 14) are pruned automatically, so the cache stays small and fast.
+
+- **🔔 Phone Alerts via Telegram (optional)**:
+  - Set `NOTIFY_TELEGRAM=true` and the bot messages your own **Saved Messages** chat when it claims a box, hits a Binance rate limit, or your Binance login expires. Useful when it runs hidden in the background.
+
+- **🧾 Size-Capped Logs**:
+  - `claimer.log` rotates at `LOG_MAX_MB` (default 5 MB) and keeps 3 old files, instead of growing forever.
 
 - **🛡️ Strict Process Isolation & Non-Interference**:
   - Browser lock cleanup strictly targets processes explicitly bound to this bot's local `./user_data/` directory.
@@ -65,7 +76,8 @@ binance-auto-claimer/
 ## 🚀 Getting Started
 
 ### 1. Prerequisites
-- Python 3.9+
+- Windows 10/11 (the helper `.bat` / autostart scripts are Windows-only; `main.py` itself is cross-platform)
+- Python 3.10+
 - A Binance account
 - A Telegram account with API credentials from [my.telegram.org](https://my.telegram.org)
 
@@ -108,6 +120,14 @@ python -m playwright install chromium
    ENABLE_SQUARE_CLAIMS=false
    ```
 
+### Optional settings
+
+| Variable | Default | What it does |
+| :--- | :--- | :--- |
+| `NOTIFY_TELEGRAM` | `false` | Send claim / rate-limit / login-expired alerts to your Telegram *Saved Messages* |
+| `LOG_MAX_MB` | `5` | Size at which `claimer.log` rotates (3 backups kept) |
+| `CACHE_RETENTION_DAYS` | `14` | How long claimed codes are remembered (minimum 2) |
+
 ---
 
 ## 🏃 Running the Auto-Claimer
@@ -131,7 +151,7 @@ python main.py
 
 ### First-Time Run Flow:
 1. **Telegram Authorization**: Telethon will connect using your phone number and prompt for the 5-digit code sent to your Telegram app. This generates your local `binance_session.session`.
-2. **Binance Session**: Chromium will open to `https://www.binance.com/en/my/wallet/account/payment/cryptobox`. Log in manually (solve 2FA). Your session is saved to `./user_data/` so you won't need to log in again.
+2. **Binance Session**: Run `login.bat` (or `python login.py`) once. A visible Chromium window opens on the Crypto Box page; log in manually (solve 2FA). Your session is saved to `./user_data/`. If Binance ever logs you out, the worker holds incoming drops and (with `NOTIFY_TELEGRAM=true`) pings you; run `login.bat` again and they are claimed on restart.
 3. **Catch-Up & Live Monitoring**:
    - The bot performs an intelligent sweep of channel history for recent unredeemed drops and auto-claims them.
    - It then remains running in the background, claiming new drops with stealth delays and circuit breaker protection!
@@ -144,7 +164,7 @@ The bot includes an enterprise-grade Windows autostart system that keeps the cla
 - **Direct Background Service**: Runs `redpacket-claimer.exe` in headless mode directly under Task Scheduler with battery exemption (`-AllowStartIfOnBatteries`) and failure restart (`RestartOnFailure`).
 - **Network Startup Delay (15s)**: Delays startup slightly on boot to ensure Wi-Fi/Ethernet and DNS are online before attempting to connect.
 - **Sleep & Wake Auto-Recovery**: Triggers on `Microsoft-Windows-Power-Troubleshooter` Event 1 to instantly re-check channels when your PC wakes up.
-- **Timestamped Logs**: All claimed drops and worker events are logged with timestamps in `claimer.log` and stored with metadata in `claimed_cache.json`.
+- **Timestamped Logs**: All claimed drops and worker events are logged with timestamps in the rotating `claimer.log` and stored with metadata in `claimed_cache.json`.
 
 ### 🔍 Check Worker Status & Last Code Redeemed
 Want to know if the background worker is running and claiming codes?
@@ -175,10 +195,11 @@ Want to know if the background worker is running and claiming codes?
 
 ## 🧪 Running Tests
 
-Execute the built-in comprehensive unit test suite:
+Run the unit test suite (parser, URL allow-list, redemption helpers, lockout handling, cache and logging):
 ```bash
-python -m unittest test_claimer.py -v
+python -m pytest -q
 ```
+The same suite runs on every push via GitHub Actions.
 
 ---
 
@@ -192,6 +213,11 @@ The bot parses exact cooldown and lockout messages directly from Binance popups,
 
 ### Does the bot require my Binance API key or secret?
 No. The bot does not require Binance API keys. It uses a persistent local Chromium browser profile (`./user_data/`) where you log into Binance directly through standard login and 2FA.
+
+---
+
+### Is this allowed by Binance?
+Automating your own account may conflict with Binance's Terms of Use, and Binance can rate-limit or restrict accounts that submit many codes. The bot is built to be conservative (lockout parsing, circuit breaker, freshness gating), but **you use it at your own risk**. Only use it on your own account.
 
 ---
 

@@ -37,4 +37,5 @@ Thumbs.db
 held_drops.json
 
 *.log
+*.log.*
 worker_status.json
